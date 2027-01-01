@@ -15,6 +15,7 @@ from agent.context_compressor import (
     _newest_checkpoint_carrier, split_user_originated_turn)
 from agent.memory_manager import sanitize_context
 from agent.message_sanitization import _sanitize_surrogates
+from agent.persist_redaction import redact_content_tree, redact_text_for_persist, redact_tool_call_arguments
 from hermes_cli.timefmt import coerce_epoch
 from hermes_state_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _ended_by_compression,
@@ -263,8 +264,14 @@ class SessionMessagesMixin:
         *keep_reasoning* False NULLs every reasoning column). ``platform_message_id`` falls back to
         ``message_id`` (yuanbao's message-dict convention)."""
         _str_or_none = lambda v: _scrub_surrogates(v) if isinstance(v, str) else None  # noqa: E731
-        _reasoning = lambda key: msg.get(key) if keep_reasoning else None  # noqa: E731
-        encoded_content = self._encode_content(msg.get("content"))
+        # Persist-boundary redaction (STOE-2420): provisioned credential values and vault
+        # secrets land in state.db as fingerprint markers, never as live bytes. The caller's
+        # message dict keeps its live content — within-turn replay is untouched (#43083).
+        _persist_str = lambda v: redact_text_for_persist(v) if isinstance(v, str) else v  # noqa: E731
+        _reasoning = lambda key: _persist_str(msg.get(key)) if keep_reasoning else None  # noqa: E731
+        encoded_content = self._encode_content(redact_content_tree(msg.get("content")))
+        if tool_calls:
+            tool_calls = redact_tool_call_arguments(tool_calls)
         encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
         encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
         display_metadata = self._encode_display_metadata(msg.get("display_metadata"))
@@ -282,7 +289,7 @@ class SessionMessagesMixin:
               for k in ("reasoning_details", "codex_reasoning_items", "codex_message_items")),
             msg.get("platform_message_id") or msg.get("message_id"),
             1 if msg.get("observed") else 0, 1 if msg.get("_compressed_summary") else 0, 1,
-            _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
+            _str_or_none(_persist_str(msg.get("api_content"))), _str_or_none(msg.get("display_kind")),
             display_metadata, self._display_identity(self._display_dedupe_key(identity_row)))
 
     @staticmethod
@@ -918,7 +925,9 @@ class SessionMessagesMixin:
             "UPDATE messages SET api_content = ? WHERE id = (SELECT id FROM messages "
             "WHERE session_id = ? AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1"
             ") AND content IS ?",
-            (_scrub_surrogates(api_content), session_id, self._encode_content(content)))
+            (_scrub_surrogates(redact_text_for_persist(api_content)) if isinstance(api_content, str)
+                else _scrub_surrogates(api_content),
+                session_id, self._encode_content(content)))
 
     def set_message_api_content(
         self, session_id: str, row_id: int, content: Any, api_content: str
@@ -945,7 +954,9 @@ class SessionMessagesMixin:
         return self._write_rowcount(
             "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? "
             "AND role = 'user' AND active = 1 AND content IS ?",
-            (_scrub_surrogates(api_content), row_id, session_id, self._encode_content(content)))
+            (_scrub_surrogates(redact_text_for_persist(api_content)) if isinstance(api_content, str)
+                else _scrub_surrogates(api_content),
+                row_id, session_id, self._encode_content(content)))
 
     def set_user_message_content(self, session_id: str, row_id: int, content: Any) -> int:
         """Rewrite the content of ONE known active user row. Used when a user turn was written at submit

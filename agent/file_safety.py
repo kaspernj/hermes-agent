@@ -386,6 +386,16 @@ def get_read_block_error(path: str) -> Optional[str]:
                 "is a secret-bearing environment file and cannot be read to prevent credential "
                 "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX
             )
+    if reason is None:
+        # Provisioned runtime credential files (STOE-2420): report presence and fingerprint,
+        # never the value. Fail-open on guard errors — this is defense-in-depth, not a boundary.
+        try:
+            from agent.persist_redaction import credential_read_block_reason
+            provisioned = credential_read_block_reason(resolved)
+        except Exception:
+            provisioned = None
+        if provisioned:
+            reason = provisioned + _DID_SUFFIX
     return f"Access denied: {path} {reason}" if reason else None
 
 

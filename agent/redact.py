@@ -401,7 +401,8 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # An earlier pass already masked this value (``***`` or the ``«redacted:…»`` sentinel). Masking it
     # again only erases what the sentinel deliberately kept — the vendor label (``Digest ***`` →
     # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Same guard _redact_python_repr_fields uses.
-    if value == "***" or value.startswith("«redacted"):
+    # The persist-boundary fingerprint marker (STOE-2420) is in the same class.
+    if value == "***" or value.startswith("«redacted") or _is_persist_redaction_marker(value):
         return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
@@ -642,10 +643,22 @@ def mask_secret(value: str, *, head: int = 4, tail: int = 4, floor: int = 12,
     return placeholder if len(value) < floor else f"{value[:head]}...{value[-tail:]}"
 
 
+_PERSIST_MARKER_RE = re.compile(r"^<REDACTED-[A-Z0-9-]+-fp[0-9a-f]{8}>$")
+
+
+def _is_persist_redaction_marker(value: str) -> bool:
+    """True for the persist-boundary fingerprint markers (``agent/persist_redaction.py``,
+    STOE-2420): an earlier pass already replaced the secret with an identity-preserving
+    marker; masking it again would erase the fingerprint the marker deliberately keeps."""
+    return bool(value) and bool(_PERSIST_MARKER_RE.match(value))
+
+
 def _mask_token(token: str) -> str:
     """Mask a log token — 18-char floor, preserves 6 prefix / 4 suffix; empty → ``***``."""
     if not token:
         return "***"
+    if _is_persist_redaction_marker(token):
+        return token  # already replaced by the persist seam; keep the fingerprint
     return mask_secret(token, head=6, tail=4, floor=18)
 
 
@@ -689,7 +702,7 @@ def _redact_python_repr_fields(text: str) -> str:
         # An upstream pass (MCP probe header scrub, _mask_token) already masked this
         # value; re-masking would erase the scheme word it deliberately kept
         # (``'Authorization': 'Digest ***'`` → ``'***'``).
-        if "***" in value or value.startswith("«redacted:"):
+        if "***" in value or value.startswith("«redacted:") or _is_persist_redaction_marker(value):
             return match.group(0)
         # Do not retain head/tail characters here: escaped repr atoms can cross
         # a slicing boundary and leave an unescaped quote behind. A full mask is
